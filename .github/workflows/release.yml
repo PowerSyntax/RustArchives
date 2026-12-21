@@ -9,6 +9,7 @@ on:
       - 'build.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.gitignore'
       - '.github/workflows/release.yml'
 
 permissions:
@@ -28,29 +29,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - id: calc
+        shell: bash
         run: |
-          LAST=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
-          if [ -z "$LAST" ]; then
+          set -euo pipefail
+
+          LAST="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+
+          if [[ ! "$LAST" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             NEXT="0.1.0"
           else
             IFS='.' read -r MAJ MIN PAT <<< "${LAST#v}"
             NEXT="$MAJ.$MIN.$((PAT + 1))"
           fi
+
+          if git rev-parse -q --verify "refs/tags/v$NEXT" >/dev/null; then
+            echo "El tag v$NEXT ya existe."
+            exit 1
+          fi
+
           echo "ver=$NEXT" >> "$GITHUB_OUTPUT"
           echo "tag=v$NEXT" >> "$GITHUB_OUTPUT"
 
-          sed -i 's/^version = .*/version = "'"$NEXT"'"/' Cargo.toml
-          if [ -f Cargo.lock ]; then
-            cargo update --workspace
-          else
-            cargo generate-lockfile
-          fi
+          NEXT="$NEXT" python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          path = pathlib.Path("Cargo.toml")
+          text = path.read_text(encoding="utf-8")
+          version = os.environ["NEXT"]
+
+          text, count = re.subn(
+              r'(?ms)(^\[package\]\s*\n(?:(?!^\[).)*?^version\s*=\s*")[^"]+(")',
+              rf'\g<1>{version}\g<2>',
+              text,
+              count=1,
+          )
+
+          if count != 1:
+              raise SystemExit("No se encontró version dentro de [package]")
+
+          path.write_text(text, encoding="utf-8")
+          PY
+
+          cargo metadata --format-version 1 > /dev/null
 
       - name: Compartir Cargo.toml y Cargo.lock
         uses: actions/upload-artifact@v4
@@ -65,11 +94,14 @@ jobs:
     name: Format, Clippy & Tests (${{ matrix.os }})
     needs: version
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Descargar manifiestos sincronizados
         uses: actions/download-artifact@v4
@@ -102,6 +134,7 @@ jobs:
     name: Compilar (${{ matrix.os }})
     needs: [version, quality]
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -113,6 +146,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Descargar manifiestos sincronizados
         uses: actions/download-artifact@v4
@@ -132,7 +167,7 @@ jobs:
 
       - name: Renombrar binario
         shell: bash
-        run: mv ${{ matrix.bin }} ${{ matrix.out }}
+        run: mv "${{ matrix.bin }}" "${{ matrix.out }}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -149,6 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Descargar binarios
@@ -164,10 +200,21 @@ jobs:
           name: cargo-manifests
 
       - name: Verificar HEAD y publicar de forma atómica
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        shell: bash
         run: |
-          git fetch origin main
+          set -euo pipefail
+
+          git fetch origin main --tags
+
           if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
             echo "Main ha cambiado durante la compilación. Abortando release para mantener integridad."
+            exit 1
+          fi
+
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "El tag $TAG ya existe."
             exit 1
           fi
 
@@ -176,11 +223,11 @@ jobs:
 
           git add Cargo.toml Cargo.lock
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): ${{ needs.version.outputs.tag }} [skip ci]"
+            git commit -m "chore(release): $TAG [skip ci]"
           fi
 
-          git tag -a "${{ needs.version.outputs.tag }}" -m "Release ${{ needs.version.outputs.tag }}"
-          git push --atomic origin HEAD:main "${{ needs.version.outputs.tag }}"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push --atomic origin HEAD:main "$TAG"
 
       - name: Publicar en GitHub Releases
         uses: softprops/action-gh-release@v3
