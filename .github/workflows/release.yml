@@ -1,0 +1,56 @@
+name: Build Windows & Linux
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: RustArchives-linux-x86_64
+            bin_path: target/release/RustArchives
+          - os: windows-latest
+            target_name: RustArchives-windows-x86_64.exe
+            bin_path: target/release/RustArchives.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      - name: Instalar dependencias en Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+
+      - name: Configurar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilar Release
+        run: cargo build --release
+
+      - name: Preparar binario
+        shell: bash
+        run: mv ${{ matrix.bin_path }} ${{ matrix.target_name }}
+
+      - name: Subir artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target_name }}
+          path: ${{ matrix.target_name }}
+
+      - name: Publicar en GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.target_name }}
