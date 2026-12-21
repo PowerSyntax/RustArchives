@@ -98,27 +98,24 @@ impl RustArchives {
         let _ = Command::new("cmd")
             .args(["/C", "start", "", &path.to_string_lossy()])
             .spawn();
-
-        #[cfg(target_os = "macos")]
-        let _ = Command::new("open").arg(path).spawn();
     }
 }
 
 impl eframe::App for RustArchives {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("top_panel").show_inside(ui, |ui| {
+        egui::Panel::top("top_panel").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("🏠").on_hover_text("Inicio").clicked() {
-                    if let Some(home) = dirs::home_dir() {
-                        self.navigate_to(home);
-                    }
+                if ui.button("🏠").on_hover_text("Inicio").clicked()
+                    && let Some(home) = dirs::home_dir()
+                {
+                    self.navigate_to(home);
                 }
 
-                if ui.button("⬆").on_hover_text("Subir").clicked() {
-                    if let Some(parent) = self.current_path.parent() {
-                        self.navigate_to(parent.to_path_buf());
-                    }
+                if ui.button("⬆").on_hover_text("Subir").clicked()
+                    && let Some(parent) = self.current_path.parent()
+                {
+                    self.navigate_to(parent.to_path_buf());
                 }
 
                 if ui.button("🔄").on_hover_text("Recargar").clicked() {
@@ -141,7 +138,7 @@ impl eframe::App for RustArchives {
             ui.add_space(4.0);
         });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             if let Some(err) = &self.error_msg {
                 ui.colored_label(egui::Color32::RED, err);
                 return;
@@ -182,9 +179,24 @@ impl eframe::App for RustArchives {
     }
 }
 
+fn load_icon() -> egui::IconData {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes)
+        .expect("No se pudo decodificar assets/icon.png")
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([800.0, 550.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([800.0, 550.0])
+            .with_icon(load_icon()),
         ..Default::default()
     };
 
