@@ -1,28 +1,78 @@
-name: Build Windows & Linux
+name: Auto Release Windows & Linux
 
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
-  workflow_dispatch:
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustarchives-release
+  cancel-in-progress: false
 
 jobs:
-  build:
+  version:
+    name: Calcular versión y preparar manifiestos
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.calc.outputs.tag }}
+      ver: ${{ steps.calc.outputs.ver }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - id: calc
+        run: |
+          LAST=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          if [ -z "$LAST" ]; then
+            NEXT="0.1.0"
+          else
+            IFS='.' read -r MAJ MIN PAT <<< "${LAST#v}"
+            NEXT="$MAJ.$MIN.$((PAT + 1))"
+          fi
+          echo "ver=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "tag=v$NEXT" >> "$GITHUB_OUTPUT"
+
+          sed -i 's/^version = .*/version = "'"$NEXT"'"/' Cargo.toml
+          if [ -f Cargo.lock ]; then
+            cargo update --workspace
+          else
+            cargo generate-lockfile
+          fi
+
+      - name: Compartir Cargo.toml y Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-manifests
+          if-no-files-found: error
+          path: |
+            Cargo.toml
+            Cargo.lock
+
+  quality:
+    name: Format, Clippy & Tests (${{ matrix.os }})
+    needs: version
     strategy:
       matrix:
-        include:
-          - os: ubuntu-latest
-            target_name: RustArchives-linux-x86_64
-            bin_path: target/release/RustArchives
-          - os: windows-latest
-            target_name: RustArchives-windows-x86_64.exe
-            bin_path: target/release/RustArchives.exe
-
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-
     steps:
-      - name: Checkout código
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+
+      - name: Descargar manifiestos sincronizados
+        uses: actions/download-artifact@v4
+        with:
+          name: cargo-manifests
 
       - name: Instalar dependencias en Linux
         if: matrix.os == 'ubuntu-latest'
@@ -30,27 +80,111 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
 
-      - name: Configurar Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Caché de Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Compilar Release
-        run: cargo build --release
-
-      - name: Preparar binario
-        shell: bash
-        run: mv ${{ matrix.bin_path }} ${{ matrix.target_name }}
-
-      - name: Subir artefacto
-        uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: ${{ matrix.target_name }}
-          path: ${{ matrix.target_name }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Comprobar formato
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+
+      - name: Analizar código con Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Ejecutar pruebas
+        run: cargo test --all-targets --locked
+
+  build:
+    name: Compilar (${{ matrix.os }})
+    needs: [version, quality]
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: target/release/RustArchives
+            out: RustArchives-linux-x86_64
+          - os: windows-latest
+            bin: target/release/RustArchives.exe
+            out: RustArchives-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descargar manifiestos sincronizados
+        uses: actions/download-artifact@v4
+        with:
+          name: cargo-manifests
+
+      - if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilar Release (bloqueado)
+        run: cargo build --release --locked
+
+      - name: Renombrar binario
+        shell: bash
+        run: mv ${{ matrix.bin }} ${{ matrix.out }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.out }}
+          path: ${{ matrix.out }}
+          if-no-files-found: error
+
+  publish:
+    name: Sincronizar repo y publicar Release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Descargar binarios
+        uses: actions/download-artifact@v4
+        with:
+          pattern: RustArchives-*
+          path: dist
+          merge-multiple: true
+
+      - name: Descargar manifiestos sincronizados
+        uses: actions/download-artifact@v4
+        with:
+          name: cargo-manifests
+
+      - name: Verificar HEAD y publicar de forma atómica
+        run: |
+          git fetch origin main
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "Main ha cambiado durante la compilación. Abortando release para mantener integridad."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Cargo.toml Cargo.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${{ needs.version.outputs.tag }} [skip ci]"
+          fi
+
+          git tag -a "${{ needs.version.outputs.tag }}" -m "Release ${{ needs.version.outputs.tag }}"
+          git push --atomic origin HEAD:main "${{ needs.version.outputs.tag }}"
 
       - name: Publicar en GitHub Releases
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          files: ${{ matrix.target_name }}
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: RustArchives ${{ needs.version.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
